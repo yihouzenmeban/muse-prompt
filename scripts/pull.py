@@ -36,6 +36,9 @@ Configuration (environment variables):
 Usage:
     python pull.py --days 7 --limit 50 --detail 10 --health
     python pull.py --profile   # HR zones + fitness age only
+    python pull.py --days 30 --limit 60 --detail 40 --health \
+        --cache-dir ~/workspace/garmin-data/cache   # nightly brief: reuse
+        # immutable past health/details, fetch only today fresh
 """
 import argparse
 import datetime
@@ -606,6 +609,48 @@ def get_profile(personal):
     return out
 
 
+class _Cache:
+    """Per-item disk cache for immutable past data (opt-in via --cache-dir).
+
+    Health for a past date (sleep/HRV/stress/daily) and the detail of a
+    past activity never change once the day/activity is over, so they are
+    stored as one JSON file per date/activity and reused on later runs.
+    Today is never cached (its stress/daily are still changing). Only
+    non-None results are stored, so a failed fetch or a not-yet-synced
+    night is retried next time instead of being frozen in. Writes go
+    through a temp file + os.replace so a VM restart mid-pull cannot
+    leave a partial file.
+    """
+
+    def __init__(self, root):
+        self.root = Path(os.path.expanduser(root))
+        (self.root / "health").mkdir(parents=True, exist_ok=True)
+        (self.root / "detail").mkdir(parents=True, exist_ok=True)
+
+    def _read(self, path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def _write(self, path, obj):
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def get_health(self, date_str):
+        return self._read(self.root / "health" / f"{date_str}.json")
+
+    def put_health(self, date_str, entry):
+        self._write(self.root / "health" / f"{date_str}.json", entry)
+
+    def get_detail(self, activity_id):
+        return self._read(self.root / "detail" / f"{activity_id}.json")
+
+    def put_detail(self, activity_id, detail):
+        self._write(self.root / "detail" / f"{activity_id}.json", detail)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--days", type=int, default=7)
@@ -621,6 +666,10 @@ def main():
                         help="print HR zones + fitness age and exit")
     parser.add_argument("--limit", type=int, default=50,
                         help="max activities to scan")
+    parser.add_argument("--cache-dir", default=None,
+                        help="cache immutable past health/activity details "
+                             "here (per-date/per-activity JSON files); today "
+                             "is always fetched fresh")
     args = parser.parse_args()
 
     personal = build_personal(args.account)
@@ -647,6 +696,8 @@ def main():
             garth = None
 
     cutoff = (datetime.datetime.now(TZ) - datetime.timedelta(days=args.days)).date()
+    today_str = datetime.datetime.now(TZ).date().isoformat()
+    cache = _Cache(args.cache_dir) if args.cache_dir else None
     activities = []
     for a in personal.list_activities(start=0, limit=args.limit):
         start_local = (a.get("startTimeLocal") or "")[:10]
@@ -675,31 +726,45 @@ def main():
 
     if args.detail:
         for a in result["activities"][: args.detail]:
-            a["detail"] = get_activity_detail(personal, a["activity_id"])
+            adate = (a.get("start_local") or "")[:10]
+            detail = None
+            if cache and adate and adate < today_str:
+                detail = cache.get_detail(a["activity_id"])
+            if detail is None:
+                detail = get_activity_detail(personal, a["activity_id"])
+                if cache and adate and adate < today_str and detail is not None:
+                    cache.put_detail(a["activity_id"], detail)
+            a["detail"] = detail
 
     if args.health:
         health = []
         for i in range(args.days):
             d = (datetime.datetime.now(TZ) - datetime.timedelta(days=i)).date().isoformat()
-            hrv = get_hrv_day(personal, d)
-            sleep = get_sleep_day(personal, d)
-            daily = get_daily_summary(personal, d)
-            if sleep is not None and hrv is not None:
-                sleep["avg_overnight_hrv_ms"] = hrv["avg_hrv_ms"]
-                sleep["hrv_status"] = hrv["status"]
-            if sleep is not None and daily is not None:
-                sleep["body_battery_change"] = daily["body_battery_change"]
-            if i == 0 and sleep is not None and garth is not None:
-                # Stage timeline + overnight HR only for the most recent
-                # night (brief chart)
-                sleep["levels"], sleep["hr_readings"] = get_sleep_extras(
-                    garth, sleep.get("user_profile_pk"), d)
-            health.append({
-                "sleep": sleep,
-                "hrv": hrv,
-                "stress": get_stress_day(personal, d),
-                "daily": daily,
-            })
+            entry = cache.get_health(d) if cache and d < today_str else None
+            if entry is None:
+                hrv = get_hrv_day(personal, d)
+                sleep = get_sleep_day(personal, d)
+                daily = get_daily_summary(personal, d)
+                if sleep is not None and hrv is not None:
+                    sleep["avg_overnight_hrv_ms"] = hrv["avg_hrv_ms"]
+                    sleep["hrv_status"] = hrv["status"]
+                if sleep is not None and daily is not None:
+                    sleep["body_battery_change"] = daily["body_battery_change"]
+                if i == 0 and sleep is not None and garth is not None:
+                    # Stage timeline + overnight HR only for the most recent
+                    # night (brief chart)
+                    sleep["levels"], sleep["hr_readings"] = get_sleep_extras(
+                        garth, sleep.get("user_profile_pk"), d)
+                entry = {
+                    "sleep": sleep,
+                    "hrv": hrv,
+                    "stress": get_stress_day(personal, d),
+                    "daily": daily,
+                }
+                if (cache and d < today_str
+                        and (sleep is not None or hrv is not None)):
+                    cache.put_health(d, entry)
+            health.append(entry)
         result["health"] = health
         result["weight"] = get_weight_window(
             personal, cutoff.isoformat(),

@@ -3,16 +3,19 @@
 hourly forecasts as compact JSON.
 
 Uses the v1 coordinate-based API (GET /weather/v1/current|daily|hourly
-/{latitude}/{longitude} on the dedicated host; latitude first). The v7
-city-based API (/v7/weather/now|24h|3d|7d with location=LocationID) is
-deprecated by QWeather and was removed from this script on 2026-12-08.
+/{latitude}/{longitude} on the dedicated host; latitude first).
 
-The API key never appears in this script: fetch() comes from a Muse
-custom-connector helper (custom.qweather) that reads the key from the
-secure vault and calls your dedicated QWeather API host. If you don't
-use that connector, replace the fetch import with your own function
-that GETs https://<your-api-host>/weather/v1/... with your key as the
-`key` query parameter and returns the parsed JSON.
+The credential never appears in this script: fetch() comes from a helper
+(custom.qweather) that reads it from a local config file
+(~/workspace/weather/config.local.json, 0600). The helper prefers JWT
+auth (Ed25519; config {"jwt": {"kid", "iss", "sub", "private_key"}},
+sent as Authorization: Bearer) and falls back to the API key
+({"api_key", "api_host"}, X-QW-Api-Key header) when no JWT is
+configured or the gateway rejects the token. QWeather limits daily
+API KEY request volume from 2027-01-01, so JWT is the durable path.
+If you don't use that helper, replace the fetch import with your own
+function that GETs https://<your-api-host>/weather/v1/... with either
+auth method and returns the parsed JSON.
 
 QWeather keys usually don't include the geo/city-lookup API, so known
 places are mapped to "latitude,longitude" in PLACES below. Keep your
@@ -21,8 +24,7 @@ own cities OUT of this script: put them in a JSON object
 ~/workspace/weather/places.local.json — entries there override the
 examples below, and that file is yours, never part of the template.
 
-Output shape (same keys as the v7 version; temperatures and humidity
-are now JSON numbers, not strings):
+Output shape (temperatures and humidity are JSON numbers):
   now:    {place, time, weather, temp_c, feels_like_c, humidity,
            wind, precip_mm}
   daily:  [{date, day, night, temp_max, temp_min, wind_day,
@@ -65,8 +67,8 @@ try:
 except (OSError, ValueError):
     pass
 
-# v1 wind compass codes (lowercase) -> Chinese wind direction, matching
-# the v7 windDir wording (e.g. "东北风3级").
+# v1 wind compass codes (lowercase) -> Chinese wind direction
+# (e.g. "东北风3级").
 COMPASS = {
     "n": "北风", "nne": "北东北风", "ne": "东北风", "ene": "东东北风",
     "e": "东风", "ese": "东东南风", "se": "东南风", "sse": "南东南风",
@@ -102,7 +104,7 @@ def _wind_text(wind):
 
 
 def _pct(frac):
-    """v1 humidity is a 0-1 fraction; v7 callers expect percent."""
+    """v1 humidity is a 0-1 fraction; output percent."""
     return round(frac * 100) if frac is not None else None
 
 
@@ -127,7 +129,7 @@ def cmd_now(place):
 
 
 def _day_precip(d):
-    """v1 splits precipitation into daytime/nighttime; v7 gave a daily total."""
+    """Daily precipitation total: v1 splits it into daytime/nighttime."""
     total, found = 0.0, False
     for part in ("daytime", "nighttime"):
         v = _amount((d.get(part) or {}).get("precipitation"))
@@ -138,7 +140,7 @@ def _day_precip(d):
 
 
 def _day_humidity(d):
-    """v7 gave one daily humidity; v1 gives daytime/nighttime fractions."""
+    """Daily humidity: average of v1 daytime/nighttime fractions, as percent."""
     vals = [(d.get(part) or {}).get("humidity")
             for part in ("daytime", "nighttime")]
     vals = [v for v in vals if v is not None]

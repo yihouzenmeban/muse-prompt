@@ -22,7 +22,12 @@ Swagger spec):
 - Two things the Personal API does not expose — per-lap splits and the
   sleep stage timeline — come from the garth backend of the
   garmin2coros project (https://github.com/yihouzenmeban/garmin2coros),
-  which this script imports. Clone that repo first.
+  which this script imports. Clone that repo first. The activity
+  time-series stream also falls back to that login session, but only
+  when the Personal details endpoint answers 404 (as it has since
+  2026-12-20, new and old activities alike) or returns no usable
+  curve fields; detail.stream_source records which path served it,
+  and detail.stream_error explains both failures when neither does.
 
 Configuration (environment variables):
 - GARMIN_SYNC_PROJECT: path to your garmin2coros clone
@@ -388,36 +393,12 @@ def _speed_to_pace(speed):
     return round(1000 / speed / 60, 2) if speed else None
 
 
-def get_activity_stream(personal, activity_id, points=None, elapsed_s=None):
-    """Time-series stream via the Personal details endpoint (chart data).
+def _parse_stream(det):
+    """Parse a details payload into hr/pace/speed/elevation series.
 
-    Returns downsampled hr / pace / elevation series for rendering a
-    mini timeline chart. Pace is derived from speed and lightly smoothed
-    (5-point moving average, None-aware). Failure-tolerant: None.
-
-    Sampling is duration-adaptive (2026-10-27 fix for the old fixed
-    maxChartSize=160, which made longer activities sparser and could not
-    resolve 20 s strides): target one point per second, i.e. the watch's
-    native 1 Hz rate. The request is ceil(elapsed)+1, NOT exactly the
-    duration: the server returns full native data only when requested >=
-    native count, and requesting exactly the duration decimates
-    (verified 2026-10-27: 2852 -> 1437 rows, 2853 -> 2853). The +1 covers
-    the inclusive endpoints (records = span+1 for a clean 1 Hz run) and
-    elapsed (not timer duration) covers pauses/gaps. Callers that pass
-    points explicitly keep the old behavior.
-    """
-    if points is None:
-        if elapsed_s:
-            import math
-            points = math.ceil(elapsed_s) + 1
-        else:
-            points = 160
-    try:
-        det = personal.get_json(
-            f"activity-service/activity/{activity_id}/details",
-            params={"maxChartSize": points})
-    except Exception:
-        return None
+    Returns None when the payload carries no usable curve (no rows, or
+    heart-rate / speed / elevation series entirely empty) so callers can
+    treat it as missing fields rather than a real stream."""
     if not isinstance(det, dict):
         return None
     idx = {dsc.get("key"): dsc.get("metricsIndex")
@@ -439,6 +420,9 @@ def get_activity_stream(personal, activity_id, points=None, elapsed_s=None):
     hr_raw = series("directHeartRate")
     spd = series("directSpeed")
     elev = series("directElevation")
+    if not (any(v for v in hr_raw) and any(v for v in spd)
+            and any(v is not None for v in elev)):
+        return None
     pace = [round(1000 / v / 60, 2) if v and v > 0.5 else None for v in spd]
     kmh = [round(v * 3.6, 1) if v is not None else None for v in spd]
     smooth = []
@@ -457,7 +441,71 @@ def get_activity_stream(personal, activity_id, points=None, elapsed_s=None):
     }
 
 
-def get_activity_detail(personal, activity_id):
+def _http_status(exc):
+    return getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def get_activity_stream(personal, activity_id, points=None, elapsed_s=None,
+                        garth=None):
+    """Time-series stream via the details endpoint (chart data).
+
+    Primary path is the Personal API. Since 2026-12-20 its details
+    endpoint returns HTTP 404 for new and old activities alike (the
+    activity endpoint itself still works), while the same path on the
+    Connect API via the garth login session returns the full stream.
+    So: fall back to garth ONLY when Personal answers 404 or returns a
+    payload without usable curve fields. Any other Personal error is
+    reported, not rerouted. Returns (stream, source, error): stream is
+    None and error explains both paths when neither yields a curve —
+    never an empty or estimated stream.
+
+    Sampling is duration-adaptive (2026-10-27 fix for the old fixed
+    maxChartSize=160, which made longer activities sparser and could not
+    resolve 20 s strides): target one point per second, i.e. the watch's
+    native 1 Hz rate. The request is ceil(elapsed)+1, NOT exactly the
+    duration: the server returns full native data only when requested >=
+    native count, and requesting exactly the duration decimates
+    (verified 2026-10-27: 2852 -> 1437 rows, 2853 -> 2853). The +1 covers
+    the inclusive endpoints (records = span+1 for a clean 1 Hz run) and
+    elapsed (not timer duration) covers pauses/gaps. Callers that pass
+    points explicitly keep the old behavior.
+    """
+    if points is None:
+        if elapsed_s:
+            import math
+            points = math.ceil(elapsed_s) + 1
+        else:
+            points = 160
+    path = f"activity-service/activity/{activity_id}/details"
+    try:
+        det = personal.get_json(path, params={"maxChartSize": points})
+        stream = _parse_stream(det)
+        if stream:
+            return stream, "personal", None
+        personal_error = "Personal details payload has no usable curve fields"
+    except Exception as exc:
+        if _http_status(exc) != 404:
+            return None, None, (f"Personal details failed: "
+                                f"{type(exc).__name__} {_http_status(exc) or ''}".strip())
+        personal_error = "Personal details returned HTTP 404"
+    # Fallback: same details path through the garth login session.
+    # `garth` may be a client or a zero-arg callable building one lazily,
+    # so the login is only touched when the fallback actually triggers.
+    try:
+        client = garth() if callable(garth) else garth
+        if client is None:
+            raise RuntimeError("garth login unavailable")
+        det = _connectapi(client, f"/{path}?maxChartSize={points}")
+    except Exception as exc:
+        return None, None, (f"{personal_error}; garth details failed: "
+                            f"{type(exc).__name__} {_http_status(exc) or ''}".strip())
+    stream = _parse_stream(det)
+    if stream:
+        return stream, "garth", None
+    return None, None, f"{personal_error}; garth details payload has no usable curve fields"
+
+
+def get_activity_detail(personal, activity_id, garth=None):
     """activity-service detail + attached structured workout (Personal API).
 
     Carries what the list summary lacks: training load, anaerobic effect,
@@ -516,11 +564,15 @@ def get_activity_detail(personal, activity_id):
                                        if s.get("groundContactTime") else None),
             "steps": s.get("steps"),
         }
-    stream = get_activity_stream(personal, activity_id,
-                                 elapsed_s=(s.get("elapsedDuration")
-                                            or s.get("duration")))
+    stream, stream_source, stream_error = get_activity_stream(
+        personal, activity_id, garth=garth,
+        elapsed_s=(s.get("elapsedDuration") or s.get("duration")))
     if stream:
         detail["stream"] = stream
+        detail["stream_source"] = stream_source
+    else:
+        # Explicit, never a silent empty curve: which paths failed and why.
+        detail["stream_error"] = stream_error
     try:
         workouts = personal.get_json(
             f"activity-service/activity/{activity_id}/workouts")
@@ -695,6 +747,15 @@ def main():
         except Exception:
             garth = None
 
+    def garth_lazy():
+        # Stream fallback only: build/login on first actual need so a
+        # working Personal details endpoint never touches the login.
+        nonlocal garth
+        if garth is None:
+            garth = build_client(args.account)
+            garth.ensure_login()
+        return garth
+
     cutoff = (datetime.datetime.now(TZ) - datetime.timedelta(days=args.days)).date()
     today_str = datetime.datetime.now(TZ).date().isoformat()
     cache = _Cache(args.cache_dir) if args.cache_dir else None
@@ -730,8 +791,14 @@ def main():
             detail = None
             if cache and adate and adate < today_str:
                 detail = cache.get_detail(a["activity_id"])
+                if detail is not None and not detail.get("stream"):
+                    # Cached while the Personal details endpoint was
+                    # 404ing: no curve in it, refetch instead of
+                    # serving the gap forever.
+                    detail = None
             if detail is None:
-                detail = get_activity_detail(personal, a["activity_id"])
+                detail = get_activity_detail(personal, a["activity_id"],
+                                             garth=garth_lazy)
                 if cache and adate and adate < today_str and detail is not None:
                     cache.put_detail(a["activity_id"], detail)
             a["detail"] = detail

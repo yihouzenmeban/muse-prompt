@@ -28,6 +28,12 @@ Swagger spec):
   2026-12-20, new and old activities alike) or returns no usable
   curve fields; detail.stream_source records which path served it,
   and detail.stream_error explains both failures when neither does.
+- Health Snapshots and the sleep score components come from the
+  day's original wellness files (GET /download-service/files/
+  wellness/{date}, a ZIP of the watch's own FIT files) via the same
+  garth login — the Personal API does not serve them. --wellness
+  [DATE] fetches one day; --health attaches today's bundle to
+  health[0].wellness.
 
 Configuration (environment variables):
 - GARMIN_SYNC_PROJECT: path to your garmin2coros clone
@@ -148,6 +154,108 @@ def build_client(account_id=ACCOUNT_ID):
 def _connectapi(client, path):
     """Arbitrary Connect API GET via the garth backend (read-only use)."""
     return client.backend.connectapi(path)
+
+
+# FIT profile field numbers fitparse does not name yet, verified
+# 2026-12-21 by decoding the same files with garmin_fit_sdk and by
+# matching a Health Snapshot the user read off the watch (2026-12-16
+# 20:16: avg HR 75, max 88, RMSSD 31 ms, SpO2 100%).
+_SNAPSHOT_SESSION_FIELDS = {
+    "unknown_110": "sport_profile_name",
+    "unknown_169": ("avg_respiration_rate", 100),   # breaths/min x100
+    "unknown_170": ("max_respiration_rate", 100),
+    "unknown_180": ("min_respiration_rate", 100),
+    "unknown_194": "avg_spo2",
+    "unknown_195": "avg_stress",
+    "unknown_197": "sdrr_hrv_ms",
+    "unknown_198": "rmssd_hrv_ms",
+}
+# sleep_assessment message (global 346) in SLEEP_DATA.fit
+_SLEEP_ASSESSMENT_FIELDS = {
+    "unknown_0": "combined_awake_score",
+    "unknown_1": "awake_time_score",
+    "unknown_2": "awakenings_count_score",
+    "unknown_3": "deep_sleep_score",
+    "unknown_4": "sleep_duration_score",
+    "unknown_5": "light_sleep_score",
+    "unknown_6": "overall_sleep_score",
+    "unknown_7": "sleep_quality_score",
+    "unknown_8": "sleep_recovery_score",
+    "unknown_9": "rem_sleep_score",
+    "unknown_10": "sleep_restlessness_score",
+    "unknown_11": "awakenings_count",
+    "unknown_14": "interruptions_score",
+    "unknown_15": ("average_stress_during_sleep", 100),
+}
+
+
+def _fit_fields(msg, mapping):
+    out = {}
+    for f in msg.fields:
+        if f.value is None or f.name not in mapping:
+            continue
+        spec = mapping[f.name]
+        if isinstance(spec, tuple):
+            out[spec[0]] = round(f.value / spec[1], 2)
+        else:
+            out[spec] = f.value
+    return out
+
+
+def get_wellness_bundle(client, date_str):
+    """One day's original wellness files via the garth login session.
+
+    GET /download-service/files/wellness/{date} returns a ZIP of the
+    watch's own FIT files for that day (monitoring, SLEEP_DATA,
+    HRV_STATUS, Health Snapshot activities...). The Personal API does
+    not serve it. We extract only what no JSON endpoint carries:
+    Health Snapshot sessions (avg/max HR, SpO2, stress, SDRR/RMSSD
+    HRV, respiration) and the sleep assessment score components.
+    Garmin files a night under the wake-up day, so date_str is the
+    morning the sleep ended. Raises on download/parse failure —
+    callers decide how to report it; nothing is estimated.
+    """
+    import io
+    import zipfile
+    from fitparse import FitFile
+
+    data = client.backend.download(
+        f"/download-service/files/wellness/{date_str}")
+    bundle = {"date": date_str, "health_snapshots": [],
+              "sleep_assessment": None, "file_kinds": {}}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for name in z.namelist():
+            kind = name.split("_", 1)[-1].removesuffix(".fit")
+            bundle["file_kinds"][kind] = bundle["file_kinds"].get(kind, 0) + 1
+            if kind not in ("ACTIVITY", "SLEEP_DATA"):
+                continue
+            fit = FitFile(io.BytesIO(z.read(name)))
+            if kind == "SLEEP_DATA":
+                for msg in fit.get_messages("unknown_346"):
+                    bundle["sleep_assessment"] = _fit_fields(
+                        msg, _SLEEP_ASSESSMENT_FIELDS)
+                continue
+            for msg in fit.get_messages("session"):
+                fields = {f.name: f.value for f in msg.fields
+                          if f.value is not None}
+                snap = _fit_fields(msg, _SNAPSHOT_SESSION_FIELDS)
+                if snap.pop("sport_profile_name", None) != "Health Snapshot":
+                    continue
+                start = fields.get("start_time")  # naive UTC from fitparse
+                if start is not None:
+                    start = (start.replace(tzinfo=datetime.timezone.utc)
+                             .astimezone(TZ).isoformat(timespec="seconds"))
+                bundle["health_snapshots"].append({
+                    "start_local": start,
+                    "duration_s": (round(fields["total_elapsed_time"])
+                                   if fields.get("total_elapsed_time")
+                                   else None),
+                    "avg_hr": fields.get("avg_heart_rate"),
+                    "max_hr": fields.get("max_heart_rate"),
+                    **snap,
+                })
+    bundle["health_snapshots"].sort(key=lambda s: s["start_local"] or "")
+    return bundle
 
 
 def summarize_activity(a):
@@ -714,6 +822,11 @@ def main():
                         help="include Personal-API activity detail (training "
                              "load, compliance, split summaries, workout "
                              "steps) for the latest N activities")
+    parser.add_argument("--wellness", nargs="?", const="today", default=None,
+                        metavar="DATE",
+                        help="include the day's original wellness files "
+                             "(Health Snapshots + sleep score components) "
+                             "via the garth login; DATE defaults to today")
     parser.add_argument("--profile", action="store_true",
                         help="print HR zones + fitness age and exit")
     parser.add_argument("--limit", type=int, default=50,
@@ -740,7 +853,7 @@ def main():
     # Build it lazily; if its login fails, laps/levels stay None and
     # everything else is unaffected.
     garth = None
-    if args.laps or args.health:
+    if args.laps or args.health or args.wellness:
         try:
             garth = build_client(args.account)
             garth.ensure_login()
@@ -836,6 +949,27 @@ def main():
         result["weight"] = get_weight_window(
             personal, cutoff.isoformat(),
             datetime.datetime.now(TZ).date().isoformat())
+        # Today's original wellness files ride along with --health so a
+        # Health Snapshot taken today is readable without being asked
+        # for twice. Failure is reported, never silently empty, and
+        # does not take the rest of health down with it.
+        if garth is not None and health:
+            try:
+                health[0]["wellness"] = get_wellness_bundle(garth, today_str)
+            except Exception as exc:
+                health[0]["wellness_error"] = (
+                    f"{type(exc).__name__} "
+                    f"{_http_status(exc) or ''}".strip())
+
+    if args.wellness:
+        wdate = today_str if args.wellness == "today" else args.wellness
+        try:
+            client = garth_lazy()
+            result["wellness"] = get_wellness_bundle(client, wdate)
+        except Exception as exc:
+            result["wellness"] = None
+            result["wellness_error"] = (
+                f"{type(exc).__name__} {_http_status(exc) or ''}".strip())
 
     totals = {}
     for a in result["activities"]:

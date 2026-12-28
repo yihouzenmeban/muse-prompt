@@ -63,10 +63,10 @@ import requests
 
 SYNC_PROJECT = os.environ.get(
     "GARMIN_SYNC_PROJECT", str(Path.home() / "workspace/garmin-sync-coros"))
-sys.path.insert(0, f"{SYNC_PROJECT}/scripts")
+sys.path.insert(0, SYNC_PROJECT)
 
-from garmin.cn.garth_backend import GarthBackend  # noqa: E402
-from garmin.garmin_client import GarminClient  # noqa: E402
+from scripts.garmin.cn.garth_backend import GarthBackend  # noqa: E402
+from scripts.garmin.client import GarminClient  # noqa: E402
 
 TZ = ZoneInfo(os.environ.get("PULL_TZ", "Asia/Shanghai"))
 ACCOUNT_ID = os.environ.get("GARMIN_ACCOUNT", "account_a")
@@ -153,7 +153,7 @@ def build_client(account_id=ACCOUNT_ID):
 
 def _connectapi(client, path):
     """Arbitrary Connect API GET via the garth backend (read-only use)."""
-    return client.backend.connectapi(path)
+    return client.backend._connectapi(path)
 
 
 # FIT profile field numbers fitparse does not name yet, verified

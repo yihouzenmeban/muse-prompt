@@ -34,7 +34,7 @@ GARMIN_PROJECT = os.path.expanduser(os.environ.get("GARMIN_PROJECT", "~/workspac
 ACCOUNT_ID = os.environ.get("GARMIN_ACCOUNT_ID", "account_a")
 
 # 复用 garmin-sync-coros 的认证模块（token 加解密、garth 配置）
-sys.path.insert(0, os.path.join(GARMIN_PROJECT, "scripts"))
+sys.path.insert(0, GARMIN_PROJECT)
 
 LOCAL_TZ = ZoneInfo(os.environ.get("TZ_NAME", "Asia/Shanghai"))
 
@@ -186,15 +186,13 @@ def zepp_weight_records(s, uid, limit=200):
 
 def garmin_login():
     """复用 garmin-sync-coros 目标账号的 token；失效则做一次无头密码登录。"""
-    from garmin.garth_auth import (
+    from scripts.garmin.cn.garth_auth import (
         apply_browser_user_agent,
         configure_domain,
-        load_garth,
-        remove_garth_user_agent,
-    )
-    from garmin.garth_token_store import (
         has_encrypted_token,
+        load_garth,
         read_encrypted_token,
+        remove_garth_user_agent,
         write_encrypted_token,
     )
 

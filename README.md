@@ -1,6 +1,6 @@
 # muse-prompt
 
-七个 Muse 自动化任务的 **prompt 模板**，供参考搭建同款功能。模板从实际在用的版本脱敏泛化而来：具体赛事、个人数据、文件路径等都换成了 `{{占位符}}`，保留的是方法论本身——数据口径、判断规则、安全边界和失败处理。复制文件、替换占位符、填进你自己的任务即可。其中两个功能的核心代码在各自的开源仓库里，模板只沉淀 Muse 侧的调度安排并直接引用仓库。
+八个 Muse 自动化任务的 **prompt 模板**，供参考搭建同款功能。模板从实际在用的版本脱敏泛化而来：具体赛事、个人数据、文件路径等都换成了 `{{占位符}}`，保留的是方法论本身——数据口径、判断规则、安全边界和失败处理。复制文件、替换占位符、填进你自己的任务即可。其中两个功能的核心代码在各自的开源仓库里，模板只沉淀 Muse 侧的调度安排并直接引用仓库。
 
 ## 内容
 
@@ -30,11 +30,11 @@
 
 ### [garmin-coros-sync.md](garmin-coros-sync.md) — Garmin → COROS 同步的调度安排
 
-同步代码在开源仓库 [garmin2coros](https://github.com/yihouzenmeban/garmin2coros)，本模板只沉淀调度：事件层（webhook 触发，本人账号）+ 周期层（每 30 分钟，密码账号）+ 兜底层（每日一次）的三层触发设计，两种认证形态各自失效时的处理手册，以及无人值守的网络批准粒度这个坑。
+同步代码在开源仓库 [garmin2coros](https://github.com/yihouzenmeban/garmin2coros)，本模板只沉淀调度：按认证形态选触发方式的三层触发设计：事件层（webhook 触发，API key 账号）+ 周期层（每 30 分钟，密码账号）+ 兜底层（每日一次），两种认证形态各自失效时的处理手册，以及无人值守的网络批准粒度这个坑。
 
 ### [strava-weather-sync.md](strava-weather-sync.md) — Strava 活动天气与山峰标注
 
-标注引擎在开源仓库 [update-strava-weather](https://github.com/yihouzenmeban/update-strava-weather)，本模板沉淀运行安排：webhook 通用钩子契约（钩子只发信号、拿不到活动 ID，干活端按状态自己对）、Strava 配额纪律（200/15 分钟、2,000/天，每次调用都计数、本地记账）、天气源为什么必须能查历史小时，以及 VM 重启后靠启动目标加保活检查自愈的保活 prompt。
+标注引擎在开源仓库 [update-strava-weather](https://github.com/yihouzenmeban/update-strava-weather)，本模板沉淀运行安排：webhook 通用钩子契约（钩子只发信号、拿不到活动 ID，干活端按状态自己对）、Strava 配额纪律（200/15 分钟、2,000/天，每次调用都计数、本地记账）、天气源为什么必须能查历史小时、轨迹多点采样、可选的通勤修正与 Worker 中转（均默认关），以及 VM 重启后靠启动目标加保活检查自愈的保活 prompt。
 
 ### [feed-bypass.md](feed-bypass.md) — 动态绕行生成
 
